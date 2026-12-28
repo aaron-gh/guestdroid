@@ -104,6 +104,12 @@ The APK is `build/guestdroid.apk`. The build downloads the TalkBack 5 source fro
 - Signing in to Google Play in a guest has not been tested.
 - The launcher on Android 17 can stop on a tablet-sized display.
 
+## Licence
+
+GuestDroid is free software: you can redistribute it and modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License or, at your option, any later version. See [LICENSE](LICENSE).
+
+Third-party components keep their own licences.
+
 ## Third-party components
 
 | Component | Licence |
