@@ -1,0 +1,54 @@
+--- a/src/syscall/enter.c	2026-12-27 17:31:17
++++ b/src/syscall/enter.c	2026-12-27 17:31:17
+@@ -2627,6 +2627,27 @@
+  * -errno if an error occured from the tracee's point-of-view (EFAULT
+  * for instance), otherwise 0.
+  */
++/* GuestDroid (PROOT_MKDIR_DENY set, path prefixes separated by colons):
++ * mkdir of a path given with one of these prefixes fails with EACCES.
++ * Android's libprocessgroup, finding no cgroup hierarchy, makes process
++ * group directories at the guest root (/uid_N/pid_M) whose cgroup.procs
++ * files never empty as kernel ones do, and every later kill waits its
++ * full timeout for the group to end; without the directory it does not
++ * wait.  */
++static bool mkdir_denied(const char *path)
++{
++	const char *deny = getenv("PROOT_MKDIR_DENY");
++
++	while (deny != NULL && *deny != '\0') {
++		const char *end = strchr(deny, ':');
++		size_t n = end != NULL ? (size_t) (end - deny) : strlen(deny);
++		if (n > 0 && strncmp(path, deny, n) == 0)
++			return true;
++		deny = end != NULL ? end + 1 : NULL;
++	}
++	return false;
++}
++
+ int translate_syscall_enter(Tracee *tracee)
+ {
+ 	int flags;
+@@ -3626,7 +3647,11 @@
+ 		 * (see translate_path2_parent).  */
+ 		status = get_sysarg_path(tracee, path, SYSARG_1);
+ 		if (status < 0)
++			break;
++		if (mkdir_denied(path)) {
++			status = -EACCES;
+ 			break;
++		}
+ 
+ 		status = translate_path2_parent(tracee, AT_FDCWD, path, SYSARG_1);
+ 		break;
+@@ -3740,7 +3765,11 @@
+ 
+ 		status = get_sysarg_path(tracee, path, SYSARG_2);
+ 		if (status < 0)
++			break;
++		if (mkdir_denied(path)) {
++			status = -EACCES;
+ 			break;
++		}
+ 
+ 		status = translate_path2_parent(tracee, dirfd, path, SYSARG_2);
+ 		break;

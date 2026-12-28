@@ -1,0 +1,50 @@
+--- a/src/path/path.c	2026-12-27 22:15:44
++++ b/src/path/path.c	2026-12-27 22:15:44
+@@ -797,6 +797,38 @@
+ 		list = end + 1;
+ 	}
+ 	return false;
++}
++
++/* GuestDroid (PROOT_PROC_NET_DIR set): a file of that directory stands in for the one of the
++ * same name in /proc/net (also through /proc/self and /proc/<pid>), which apps may not read
++ * (Android 17 aborts without /proc/net/psched).  */
++static bool map_proc_net(const char *path, char result[PATH_MAX])
++{
++	static const char *dir;
++	static bool checked;
++	const char *p;
++	struct stat st;
++
++	if (!checked) {
++		dir = getenv("PROOT_PROC_NET_DIR");
++		checked = true;
++	}
++	if (dir == NULL || strncmp(path, "/proc/", 6) != 0)
++		return false;
++	p = path + 6;
++	if (strncmp(p, "self/", 5) == 0)
++		p += 5;
++	else if (*p >= '0' && *p <= '9') {
++		while (*p >= '0' && *p <= '9')
++			p++;
++		if (*p++ != '/')
++			return false;
++	}
++	if (strncmp(p, "net/", 4) != 0 || p[4] == '\0' || strchr(p + 4, '/') != NULL)
++		return false;
++	if (snprintf(result, PATH_MAX, "%s/%s", dir, p + 4) >= PATH_MAX)
++		return false;
++	return lstat(result, &st) == 0 && S_ISREG(st.st_mode);
+ }
+ 
+ int translate_path(Tracee *tracee, char result[PATH_MAX], int dir_fd,
+@@ -857,6 +889,8 @@
+ 		goto skip;
+ 	if (map_cgroup_procs(joined_path, result))
+ 		goto skip;
++	if (map_proc_net(joined_path, result))
++		goto skip;
+ 	strcpy(result, "/");
+ 
+ 	/* Canonicalize regarding the new root. */

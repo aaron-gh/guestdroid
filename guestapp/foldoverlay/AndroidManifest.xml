@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GuestDroid fold overlay (Android 12L and later): the postures of the guest's device states
+     (device_state_configuration.xml, driven by the host's fold), which the window extensions need
+     to report folding features. Preinstalled in /vendor/overlay. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.aaron_gh.guestdroid.foldoverlay">
+    <overlay android:targetPackage="android" android:isStatic="true" android:priority="1" />
+    <application android:hasCode="false" />
+</manifest>

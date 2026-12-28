@@ -1,0 +1,41 @@
+--- a/src/syscall/enter.c	2026-12-27 17:31:17
++++ b/src/syscall/enter.c	2026-12-27 17:31:17
+@@ -540,6 +540,21 @@
+  * silently ignored: the caller will still see the syscall succeed (we
+  * always void it).
+  */
++/* Whether @path is one of the colon-separated paths of @list, or below
++ * one of them.  */
++static bool path_listed(const char *list, const char *path)
++{
++	while (list != NULL && *list != '\0') {
++		const char *end = strchr(list, ':');
++		size_t n = end != NULL ? (size_t) (end - list) : strlen(list);
++		if (n > 0 && strncmp(path, list, n) == 0
++		    && (path[n] == '\0' || path[n] == '/'))
++			return true;
++		list = end != NULL ? end + 1 : NULL;
++	}
++	return false;
++}
++
+ static void emulate_mount(Tracee *tracee, const char *src_user,
+ 			  const char *target_user, const char *fstype,
+ 			  unsigned long flags)
+@@ -578,6 +593,16 @@
+ 		return;
+ 
+ 	if (canonicalize_mount_target(tracee, target_user, guest_path) < 0)
++		return;
++
++	/* GuestDroid: mounts on the guest paths listed (separated by colons)
++	 * in PROOT_MOUNT_KEEP, or below them, are voided, as these already
++	 * hold what would be mounted there (Android's /apex, filled when the
++	 * guest is installed); PROOT_TMPFS_KEEP does the same for tmpfs
++	 * mounts only (Android 11's /linkerconfig, written at boot, then
++	 * bind-mounted from a subdirectory).  */
++	if (path_listed(getenv("PROOT_MOUNT_KEEP"), guest_path)
++	    || (tmpfs && path_listed(getenv("PROOT_TMPFS_KEEP"), guest_path)))
+ 		return;
+ 
+ 	cover_cwd(tracee, guest_path);

@@ -1,0 +1,4 @@
+Headers from AOSP (Apache License 2.0), unmodified, for building GuestDroid's gralloc 5
+(native/gralloc5) for Android 17 guests:
+  hardware/interfaces (main): graphics/mapper/stable-c/include/android/hardware/graphics/mapper/IMapper.h
+  system/core (android11-release): libcutils/include/cutils/native_handle.h

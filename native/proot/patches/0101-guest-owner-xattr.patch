@@ -1,0 +1,244 @@
+diff -ruN pa/src/extension/fake_id0/chown.c pb/src/extension/fake_id0/chown.c
+--- a/src/extension/fake_id0/chown.c	2026-12-27 09:38:52
++++ b/src/extension/fake_id0/chown.c	2026-12-27 09:40:44
+@@ -4,6 +4,7 @@
+ #include "syscall/sysnum.h"
+ #include "extension/fake_id0/chown.h"
+ #include "extension/fake_id0/helper_functions.h"
++#include "extension/fake_id0/owner_xattr.h"
+ 
+ #ifndef USERLAND
+ int handle_chown_enter_end(Tracee *tracee, Config *config, Reg uid_sysarg, Reg gid_sysarg) {
+@@ -12,6 +13,10 @@
+ 
+ 	uid = peek_reg(tracee, ORIGINAL, uid_sysarg);
+ 	gid = peek_reg(tracee, ORIGINAL, gid_sysarg);
++
++	/* Record the guest ownership; the kernel call itself fails for other ids
++	 * and its error is turned into success at the exit stage.  */
++	owner_xattr_chown(tracee, uid, gid);
+ 
+ 	/* Swap actual and emulated ids to get a chance of
+ 	 * success.  */
+diff -ruN pa/src/extension/fake_id0/owner_xattr.c pb/src/extension/fake_id0/owner_xattr.c
+--- a/src/extension/fake_id0/owner_xattr.c	1970-01-01 01:00:00
++++ b/src/extension/fake_id0/owner_xattr.c	2026-12-27 09:40:44
+@@ -0,0 +1,126 @@
++/* GuestDroid: guest file ownership in a user xattr of the host file.
++ *
++ * The guest's chown calls fail on the host (one real uid owns every file); fake_id0 turns
++ * the error into success. This records the requested owner in OWNER_XATTR so the stat
++ * family reports it, which programs such as Android's installd check after chown.
++ * Symbolic links cannot carry user xattrs and keep the default ownership.  */
++
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/xattr.h>
++
++#include "extension/fake_id0/owner_xattr.h"
++#include "syscall/sysnum.h"
++#include "syscall/syscall.h"
++#include "tracee/reg.h"
++#include "tracee/mem.h"
++#include "extension/fake_id0/helper_functions.h"
++
++bool owner_xattr_read(const char *host_path, bool nofollow, uint32_t *uid, uint32_t *gid)
++{
++	char value[32];
++	ssize_t n;
++
++	if (host_path[0] != '/')
++		return false;
++	n = nofollow ? lgetxattr(host_path, OWNER_XATTR, value, sizeof(value) - 1)
++		     : getxattr(host_path, OWNER_XATTR, value, sizeof(value) - 1);
++	if (n <= 0)
++		return false;
++	value[n] = '\0';
++	return sscanf(value, "%u:%u", uid, gid) == 2;
++}
++
++int owner_xattr_fd_path(const Tracee *tracee, int fd, char host_path[PATH_MAX])
++{
++	char link[64];
++	ssize_t n;
++
++	snprintf(link, sizeof(link), "/proc/%d/fd/%d", tracee->pid, fd);
++	n = readlink(link, host_path, PATH_MAX - 1);
++	if (n <= 0)
++		return -1;
++	host_path[n] = '\0';
++	return host_path[0] == '/' ? 0 : -1;
++}
++
++/* Host path named by (dirfd, path) arguments of an *at() call: a relative path (as proot
++ * leaves it) is resolved against the descriptor, or the working directory for AT_FDCWD.
++ * @version is CURRENT at the enter stage (translated arguments) and MODIFIED at exit.  */
++int owner_xattr_at_path(Tracee *tracee, RegVersion version, Reg dirfd_sysarg, Reg path_sysarg,
++			word_t flags, char host_path[PATH_MAX])
++{
++	char path[PATH_MAX];
++	char dir[PATH_MAX];
++	char link[64];
++	int dirfd = (int) peek_reg(tracee, version, dirfd_sysarg);
++	ssize_t n;
++
++	n = read_string(tracee, path, peek_reg(tracee, version, path_sysarg), PATH_MAX);
++	if (n < 0 || n >= PATH_MAX)
++		return -1;
++	if (path[0] == '/') {
++		strcpy(host_path, path);
++		return 0;
++	}
++	if (path[0] == '\0' && (flags & AT_EMPTY_PATH) == 0)
++		return -1;
++	if (dirfd == AT_FDCWD)
++		snprintf(link, sizeof(link), "/proc/%d/cwd", tracee->pid);
++	else
++		snprintf(link, sizeof(link), "/proc/%d/fd/%d", tracee->pid, dirfd);
++	n = readlink(link, dir, sizeof(dir) - 1);
++	if (n <= 0)
++		return -1;
++	dir[n] = '\0';
++	if (dir[0] != '/')
++		return -1;
++	if (path[0] == '\0') {
++		strcpy(host_path, dir);
++		return 0;
++	}
++	if ((size_t) n + 1 + strlen(path) >= PATH_MAX)
++		return -1;
++	snprintf(host_path, PATH_MAX, "%s/%s", dir, path);
++	return 0;
++}
++
++void owner_xattr_chown(Tracee *tracee, uint32_t uid, uint32_t gid)
++{
++	char host_path[PATH_MAX];
++	char value[32];
++	uint32_t old_uid = 0, old_gid = 0;
++	bool nofollow = false;
++	int status = -1;
++	word_t sysnum = get_sysnum(tracee, ORIGINAL);
++
++	if (sysnum == PR_fchown || sysnum == PR_fchown32)
++		status = owner_xattr_fd_path(tracee, (int) peek_reg(tracee, ORIGINAL, SYSARG_1), host_path);
++	else if (sysnum == PR_fchownat) {
++		word_t flags = peek_reg(tracee, ORIGINAL, SYSARG_5);
++		status = owner_xattr_at_path(tracee, CURRENT, SYSARG_1, SYSARG_2, flags, host_path);
++		nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
++	}
++	else if (sysnum == PR_chown || sysnum == PR_chown32 || sysnum == PR_lchown || sysnum == PR_lchown32) {
++		status = read_sysarg_path(tracee, host_path, SYSARG_1, CURRENT);
++		nofollow = (sysnum == PR_lchown || sysnum == PR_lchown32);
++	}
++	if (status != 0 || host_path[0] != '/')
++		return;
++
++	/* -1 keeps the current value.  */
++	if (uid == (uint32_t) -1 || gid == (uint32_t) -1)
++		(void) owner_xattr_read(host_path, nofollow, &old_uid, &old_gid);
++	if (uid == (uint32_t) -1)
++		uid = old_uid;
++	if (gid == (uint32_t) -1)
++		gid = old_gid;
++
++	snprintf(value, sizeof(value), "%u:%u", uid, gid);
++	if (nofollow)
++		(void) lsetxattr(host_path, OWNER_XATTR, value, strlen(value), 0);
++	else
++		(void) setxattr(host_path, OWNER_XATTR, value, strlen(value), 0);
++}
+diff -ruN pa/src/extension/fake_id0/owner_xattr.h pb/src/extension/fake_id0/owner_xattr.h
+--- a/src/extension/fake_id0/owner_xattr.h	1970-01-01 01:00:00
++++ b/src/extension/fake_id0/owner_xattr.h	2026-12-27 09:40:44
+@@ -0,0 +1,20 @@
++#ifndef FAKE_ID0_OWNER_XATTR_H
++#define FAKE_ID0_OWNER_XATTR_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <linux/limits.h>
++#include "tracee/tracee.h"
++#include "tracee/reg.h"
++
++/* GuestDroid: guest file ownership kept in the "user.gd.owner" xattr ("uid:gid") of the
++ * host file, written by chown and reported by the stat family.  */
++#define OWNER_XATTR "user.gd.owner"
++
++bool owner_xattr_read(const char *host_path, bool nofollow, uint32_t *uid, uint32_t *gid);
++int owner_xattr_fd_path(const Tracee *tracee, int fd, char host_path[PATH_MAX]);
++int owner_xattr_at_path(Tracee *tracee, RegVersion version, Reg dirfd_sysarg, Reg path_sysarg,
++			word_t flags, char host_path[PATH_MAX]);
++void owner_xattr_chown(Tracee *tracee, uint32_t uid, uint32_t gid);
++
++#endif /* FAKE_ID0_OWNER_XATTR_H */
+diff -ruN pa/src/extension/fake_id0/stat.c pb/src/extension/fake_id0/stat.c
+--- a/src/extension/fake_id0/stat.c	2026-12-27 09:38:52
++++ b/src/extension/fake_id0/stat.c	2026-12-27 09:40:44
+@@ -13,6 +13,7 @@
+ #include "extension/fake_id0/stat.h"
+ #include "extension/fake_id0/helper_functions.h"
+ #include "tracee/statx.h"
++#include "extension/fake_id0/owner_xattr.h"
+ 
+ /**
+  * Report the files the current user owns as owned by the user @config
+@@ -70,6 +71,11 @@
+ #ifndef USERLAND
+ int handle_stat_exit_end(Tracee *tracee, Config *config, Reg stat_sysarg) {
+ 	word_t result;
++	word_t sysnum;
++	char host_path[PATH_MAX];
++	uint32_t ids[2];
++	bool nofollow = false;
++	int status = -1;
+ 
+ 	/* Override only if it succeed.  */
+ 	result = peek_reg(tracee, CURRENT, SYSARG_RESULT);
+@@ -78,6 +84,25 @@
+ 
+ 	override_stat_owner(tracee, config, peek_reg(tracee, ORIGINAL, stat_sysarg));
+ 
++	/* Ownership recorded by chown (see owner_xattr.c).  */
++	sysnum = get_sysnum(tracee, ORIGINAL);
++	if (sysnum == PR_fstat || sysnum == PR_fstat64)
++		status = owner_xattr_fd_path(tracee, (int) peek_reg(tracee, ORIGINAL, SYSARG_1), host_path);
++	else if (sysnum == PR_newfstatat || sysnum == PR_fstatat64) {
++		word_t flags = peek_reg(tracee, ORIGINAL, SYSARG_4);
++		status = owner_xattr_at_path(tracee, MODIFIED, SYSARG_1, SYSARG_2, flags, host_path);
++		nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0;
++	}
++	else if (sysnum == PR_lstat || sysnum == PR_lstat64 || sysnum == PR_stat || sysnum == PR_stat64) {
++		status = read_sysarg_path(tracee, host_path, SYSARG_1, MODIFIED);
++		nofollow = (sysnum == PR_lstat || sysnum == PR_lstat64);
++	}
++	if (status == 0 && owner_xattr_read(host_path, nofollow, &ids[0], &ids[1])) {
++		word_t address = peek_reg(tracee, ORIGINAL, stat_sysarg);
++		poke_uint32(tracee, address + offsetof_stat_uid(tracee), ids[0]);
++		poke_uint32(tracee, address + offsetof_stat_gid(tracee), ids[1]);
++	}
++
+ 	return 0;
+ }
+ #endif /* ifndef USERLAND */
+@@ -202,7 +227,18 @@
+ 		return 0;
+ 	}
+ #else
++	uint32_t ids[2];
++
+ 	(void) tracee;
++	/* Ownership recorded by chown (see owner_xattr.c).  */
++	if (owner_xattr_read(state->host_path, false, &ids[0], &ids[1])) {
++		if (state->statx_buf.stx_mask & STATX_UID)
++			state->statx_buf.stx_uid = ids[0];
++		if (state->statx_buf.stx_mask & STATX_GID)
++			state->statx_buf.stx_gid = ids[1];
++		state->updated_stats = true;
++		return 0;
++	}
+ #endif
+ 	if (state->statx_buf.stx_mask & STATX_UID) {
+ 		if (state->statx_buf.stx_uid == get_host_uid()) {

@@ -1,0 +1,188 @@
+--- a/src/extension/fake_id0/fake_id0.c	2026-12-27 20:07:03
++++ b/src/extension/fake_id0/fake_id0.c	2026-12-27 20:15:58
+@@ -51,6 +51,7 @@
+ #include "arch.h"
+ 
+ #include "extension/fake_id0/chown.h"
++#include "extension/fake_id0/owner_xattr.h"
+ #include "extension/fake_id0/getsockopt.h"
+ #include "extension/fake_id0/sendmsg.h"
+ #include "extension/fake_id0/socket.h"
+@@ -319,6 +320,12 @@
+ 
+ /* List of syscalls handled by this extensions.  */
+ static FilteredSysnum filtered_sysnums[] = {
++#ifndef USERLAND
++	/* GuestDroid (PROOT_ACCESS_RO): exit stage requested for W_OK.  */
++	{ PR_access,		0 },
++	{ PR_faccessat,		0 },
++	{ PR_faccessat2,	0 },
++#endif
+ #ifdef USERLAND
+ 	{ PR_access,		FILTER_SYSEXIT },
+ 	{ PR_creat,		FILTER_SYSEXIT },
+@@ -420,9 +427,115 @@
+ {
+ 	(void) chmod(node->path, node->mode);
+ 	return 0;
++}
++
++/**
++ * GuestDroid: guest uid and gid (effective) of @tracee's process, from
++ * the file its supervisor keeps per process in $PROOT_CRED_DIR ("uid R E
++ * S F" and "gid R E S F" lines; see the /proc/<pid>/status patch); the
++ * nearest ancestor's for a process without one, else root's.
++ */
++static void guest_ids(pid_t tid, unsigned *euid, unsigned *egid)
++{
++	const char *dir = getenv("PROOT_CRED_DIR");
++	char path[PATH_MAX], line[256];
++	pid_t pid = tid;
++	int depth;
++	FILE *f;
++
++	*euid = *egid = 0;
++	if (dir == NULL)
++		return;
++	snprintf(path, sizeof(path), "/proc/%d/status", tid);
++	f = fopen(path, "re");
++	if (f != NULL) {
++		while (fgets(line, sizeof(line), f) != NULL)
++			if (sscanf(line, "Tgid: %d", &pid) == 1)
++				break;
++		fclose(f);
++	}
++	for (depth = 0; depth < 16 && pid > 1; depth++) {
++		unsigned ids[8];
++		pid_t ppid = 0;
++
++		snprintf(path, sizeof(path), "%s/%d", dir, pid);
++		f = fopen(path, "re");
++		if (f != NULL) {
++			bool ok = fscanf(f, "uid %u %u %u %u gid %u %u %u %u", &ids[0], &ids[1], &ids[2], &ids[3],
++					 &ids[4], &ids[5], &ids[6], &ids[7]) == 8;
++			fclose(f);
++			if (ok) {
++				*euid = ids[1];
++				*egid = ids[5];
++				return;
++			}
++		}
++		snprintf(path, sizeof(path), "/proc/%d/status", pid);
++		f = fopen(path, "re");
++		if (f == NULL)
++			return;
++		while (fgets(line, sizeof(line), f) != NULL)
++			if (sscanf(line, "PPid: %d", &ppid) == 1)
++				break;
++		fclose(f);
++		pid = ppid;
++	}
+ }
+ 
+ /**
++ * GuestDroid: whether the guest's ids of @tracee may write the regular
++ * file at host @path (@perms): never without any write permission bit
++ * (a file of a read-only partition, which root cannot write either);
++ * otherwise as the guest owner (user.gd.owner) and mode decide, root
++ * always.  Android 14's ART refuses dex files that access(W_OK) reports
++ * writable.
++ */
++static bool guest_may_write(const Tracee *tracee, const char *path, const struct stat *perms)
++{
++	uint32_t uid = 0, gid = 0;
++	unsigned euid, egid;
++
++	if ((perms->st_mode & 0222) == 0)
++		return false;
++	guest_ids(tracee->pid, &euid, &egid);
++	if (euid == 0)
++		return true;
++	(void) owner_xattr_read(path, false, &uid, &gid);
++	if (euid == uid)
++		return (perms->st_mode & 0200) != 0;
++	if (egid == gid)
++		return (perms->st_mode & 0020) != 0;
++	return (perms->st_mode & 0002) != 0;
++}
++
++/**
++ * GuestDroid (PROOT_ACCESS_RO=1): access(W_OK) on a regular file the
++ * guest's ids of @tracee may not write (see guest_may_write) fails, also
++ * where the host owner, the app, could write it.
++ */
++static int handle_access_ro_exit_end(Tracee *tracee)
++{
++	char host_path[PATH_MAX];
++	struct stat perms;
++	word_t sysnum = get_sysnum(tracee, ORIGINAL);
++	bool at = sysnum != PR_access;
++	word_t mode = peek_reg(tracee, ORIGINAL, at ? SYSARG_3 : SYSARG_2);
++
++	if ((mode & W_OK) == 0 || getenv("PROOT_ACCESS_RO") == NULL)
++		return 0;
++	if ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) != 0)
++		return 0;
++	if (owner_xattr_at_path(tracee, MODIFIED, at ? SYSARG_1 : SYSARG_2, at ? SYSARG_2 : SYSARG_1,
++				0, host_path) < 0)
++		return 0;
++	if (stat(host_path, &perms) < 0 || !S_ISREG(perms.st_mode))
++		return 0;
++	if (!guest_may_write(tracee, host_path, &perms))
++		poke_reg(tracee, SYSARG_RESULT, (word_t) -EACCES);
++	return 0;
++}
++
++/**
+  * Force permissions of @path to "rwx" during the path translation of
+  * current @tracee's syscall, in order to simulate CAP_DAC_OVERRIDE.
+  * The original permissions are restored through talloc destructors.
+@@ -450,6 +563,19 @@
+ 	}
+ 	else
+ 		perms = *access->lstat;
++
++	/* GuestDroid (PROOT_ACCESS_RO=1): access(W_OK) gets the answer
++	 * the guest's own ids give (see guest_may_write).  */
++	if (is_final && S_ISREG(perms.st_mode) && getenv("PROOT_ACCESS_RO") != NULL) {
++		word_t sysnum = get_sysnum(tracee, ORIGINAL);
++		word_t mode = 0;
++		if (sysnum == PR_access)
++			mode = peek_reg(tracee, ORIGINAL, SYSARG_2);
++		else if (sysnum == PR_faccessat || sysnum == PR_faccessat2)
++			mode = peek_reg(tracee, ORIGINAL, SYSARG_3);
++		if ((mode & W_OK) != 0 && !guest_may_write(tracee, path, &perms))
++			return;
++	}
+ 
+ 	/* Copy the current permissions */
+ 	new_mode = perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
+@@ -659,6 +785,16 @@
+ 
+ 	sysnum = get_sysnum(tracee, ORIGINAL);
+ 	switch (sysnum) {
++
++#ifndef USERLAND
++	case PR_access:
++	case PR_faccessat:
++	case PR_faccessat2:
++		if ((peek_reg(tracee, ORIGINAL, sysnum == PR_access ? SYSARG_2 : SYSARG_3) & W_OK) != 0
++		    && getenv("PROOT_ACCESS_RO") != NULL)
++			return request_sysexit(tracee);
++		return 0;
++#endif
+ 
+ #ifdef USERLAND
+ 	/* handle_open(tracee, fd_sysarg, path_sysarg, flags_sysarg, mode_sysarg, config) */
+@@ -1230,6 +1366,11 @@
+ 			return 0;
+ 		}
+ 
++	case PR_access:
++	case PR_faccessat:
++	case PR_faccessat2:
++		return handle_access_ro_exit_end(tracee);
++
+ #ifndef USERLAND
+ 	case PR_fstatat64:
+ 	case PR_newfstatat:

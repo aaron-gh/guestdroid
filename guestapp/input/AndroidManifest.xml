@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GuestDroid input: the guest's input method. Text typed on the host's keyboard reaches guest
+     apps through it, and it keeps the guest's clipboard and the host's the same. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.aaron_gh.guestdroid.input">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="24" />
+    <application android:label="GuestDroid Input" android:directBootAware="true">
+        <service
+            android:name=".InputService"
+            android:label="GuestDroid Input"
+            android:permission="android.permission.BIND_INPUT_METHOD"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/method" />
+        </service>
+    </application>
+</manifest>

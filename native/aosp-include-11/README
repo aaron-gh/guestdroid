@@ -1,0 +1,4 @@
+Headers from AOSP android11-release (Apache License 2.0), unmodified, for building the HWC2
+module of hwcomposer.gd (native/hwcomposer) for Android 11 and later guests:
+  hardware/libhardware: include/hardware/{hwcomposer2.h,hwcomposer_defs.h,hardware.h,gralloc.h,fb.h}
+  system/core: libsystem/include/system/graphics*.h, libcutils/include/cutils/native_handle.h

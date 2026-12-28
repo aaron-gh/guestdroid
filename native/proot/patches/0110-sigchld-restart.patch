@@ -1,0 +1,26 @@
+--- a/src/syscall/enter.c	2026-12-27 18:30:43
++++ b/src/syscall/enter.c	2026-12-27 18:30:43
+@@ -2682,6 +2682,23 @@
+ 	if (syscall_number == PR_rt_sigaction && getenv("PROOT_NO_SIGSYS_RESTORE") == NULL)
+ 		remember_sigsys_action(tracee);
+ 
++	/* GuestDroid (PROOT_SIGCHLD_RESTART set): SIGCHLD handlers get SA_RESTART.
++	 * Calls a seccomp supervisor emulates (user notifications) fail with
++	 * EINTR when a signal arrives before the supervisor has received them,
++	 * which the real calls (capget(2), for one) never do; Android's zygote
++	 * gives up on such a failure while its children exit.  */
++	if (syscall_number == PR_rt_sigaction && getenv("PROOT_SIGCHLD_RESTART") != NULL
++	    && peek_reg(tracee, ORIGINAL, SYSARG_1) == SIGCHLD && sizeof_word(tracee) == 8) {
++		word_t address = peek_reg(tracee, ORIGINAL, SYSARG_2);
++		word_t action[2];
++
++		if (address != 0 && read_data(tracee, action, address, sizeof(action)) == 0
++		    && action[0] > 1 && (action[1] & SA_RESTART) == 0) {
++			action[1] |= SA_RESTART;
++			(void) write_data(tracee, address + sizeof(word_t), &action[1], sizeof(word_t));
++		}
++	}
++
+ 	/* The descriptor about to be opened may get the number of one
+ 	 * whose guest path is remembered, see remember_fd_path().  */
+ 	switch (syscall_number) {

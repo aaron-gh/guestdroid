@@ -1,0 +1,58 @@
+diff -ruN pa3/src/path/path.c pb3/src/path/path.c
+--- a/src/path/path.c	2026-12-27 11:45:33
++++ b/src/path/path.c	2026-12-27 11:45:33
+@@ -609,6 +609,45 @@
+  * canonicalize() for the meaning of @deref_final.  This function
+  * returns -errno if an error occured, otherwise 0.
+  */
++/* GuestDroid (PROOT_SELINUX_ATTR_DIR set): the guest's SELinux process attributes,
++ * /proc/<pid>[/task/<tid>]/attr/<name>, are files in that directory instead of the host's,
++ * which refuse an app's writes. Guest processes share them: the guest's SELinux is permissive
++ * and these only have to accept getcon(), setexeccon() and the like.  */
++static void map_selinux_attr(char result[PATH_MAX])
++{
++	static const char *dir;
++	static bool checked;
++	const char *p;
++	char mapped[PATH_MAX];
++
++	if (!checked) {
++		dir = getenv("PROOT_SELINUX_ATTR_DIR");
++		checked = true;
++	}
++	if (dir == NULL || strncmp(result, "/proc/", 6) != 0)
++		return;
++	p = result + 6;
++	if (*p < '0' || *p > '9')
++		return;
++	while (*p >= '0' && *p <= '9')
++		p++;
++	if (strncmp(p, "/task/", 6) == 0) {
++		p += 6;
++		if (*p < '0' || *p > '9')
++			return;
++		while (*p >= '0' && *p <= '9')
++			p++;
++	}
++	if (strncmp(p, "/attr/", 6) != 0)
++		return;
++	p += 6;
++	if (*p == '\0' || strchr(p, '/') != NULL)
++		return;
++	if (snprintf(mapped, sizeof(mapped), "%s/%s", dir, p) >= (int) sizeof(mapped))
++		return;
++	strcpy(result, mapped);
++}
++
+ int translate_path(Tracee *tracee, char result[PATH_MAX], int dir_fd,
+ 		const char *user_path, bool deref_final)
+ {
+@@ -683,6 +722,8 @@
+ 	status = substitute_binding(tracee, GUEST, result);
+ 	if (status < 0)
+ 		return status;
++
++	map_selinux_attr(result);
+ 
+ skip:
+ 	VERBOSE(tracee, 2, "vpid %" PRIu64 ":          -> \"%s\"",

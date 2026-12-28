@@ -1,0 +1,101 @@
+diff -ru a/src/syscall/enter.c b/src/syscall/enter.c
+--- a/src/syscall/enter.c	2026-12-27 20:43:02
++++ b/src/syscall/enter.c	2026-12-27 20:43:17
+@@ -994,6 +994,8 @@
+ 	 * insort_tmpfs_binding()), and they are kept on error.  */
+ 	previous = tracee->fs;
+ 	tracee->fs = talloc_zero(tracee, FileSystemNameSpace);
++	if (tracee->fs != NULL)
++		tracee->fs->mntns_id = previous->mntns_id;
+ 	if (   tracee->fs == NULL
+ 	    || new_binding(tracee, new_root_host, "/", true) == NULL
+ 	    || initialize_bindings(tracee) < 0)
+diff -ru a/src/syscall/exit.c b/src/syscall/exit.c
+--- a/src/syscall/exit.c	2026-12-27 20:43:02
++++ b/src/syscall/exit.c	2026-12-27 20:43:17
+@@ -500,6 +500,34 @@
+ 			break;
+ 		}
+ 
++		/* GuestDroid (PROOT_MNTNS_ID set): "/proc/<pid>/ns/mnt" names
++		 * the emulated mount name-space of that tracee, so a process
++		 * sees its link change after unshare(CLONE_NEWNS) as with the
++		 * kernel (Android 15's init compares these to tell its two
++		 * mount name-spaces apart).  */
++		{
++			int ns_pid;
++			unsigned long long ns_number;
++			char extra;
++
++			if (   getenv("PROOT_MNTNS_ID") != NULL
++			    && sscanf(referer, "/proc/%d/ns/mnt%c", &ns_pid, &extra) == 1
++			    && sscanf(referee, "mnt:[%llu]", &ns_number) == 1) {
++				Tracee *owner = get_tracee(tracee, (pid_t) ns_pid, false);
++				if (owner != NULL && owner->fs != NULL && owner->fs->mntns_id != 0) {
++					int length = snprintf(referee, sizeof(referee), "mnt:[%llu]",
++							      ns_number + ((unsigned long long) owner->fs->mntns_id << 32));
++					if ((size_t) length > max_size)
++						length = (int) max_size;
++					status = write_data(tracee, output, referee, length);
++					if (status < 0)
++						break;
++					status = length;
++					break;
++				}
++			}
++		}
++
+ 		if (status == 1) {
+ 			/* Empty path was passed (""),
+ 			 * indicating that path is pointed to by fd passed in first argument */
+diff -ru a/src/tracee/tracee.c b/src/tracee/tracee.c
+--- a/src/tracee/tracee.c	2026-12-27 20:43:02
++++ b/src/tracee/tracee.c	2026-12-27 20:43:17
+@@ -936,6 +936,7 @@
+ 		if (child->fs == NULL)
+ 			return -ENOMEM;
+ 
++		child->fs->mntns_id = parent->fs->mntns_id;
+ 		child->fs->cwd = talloc_strdup(child->fs, parent->fs->cwd);
+ 		if (child->fs->cwd == NULL)
+ 			return -ENOMEM;
+@@ -1063,6 +1064,7 @@
+  */
+ int unshare_fs(Tracee *tracee, bool new_mount_ns)
+ {
++	static unsigned int last_mntns_id;
+ 	FileSystemNameSpace *previous = tracee->fs;
+ 	FileSystemNameSpace *fs;
+ 	int status;
+@@ -1073,6 +1075,8 @@
+ 		if (!new_mount_ns)
+ 			return 0;
+ 
++		previous->mntns_id = ++last_mntns_id;
++
+ 		/* Its bindings are its own already.  */
+ 		if (   talloc_reference_count(previous->bindings.guest) == 0
+ 		    && talloc_reference_count(previous->bindings.host) == 0)
+@@ -1085,6 +1089,7 @@
+ 	if (fs == NULL)
+ 		return -ENOMEM;
+ 
++	fs->mntns_id = new_mount_ns ? ++last_mntns_id : previous->mntns_id;
+ 	fs->cwd = talloc_strdup(fs, previous->cwd);
+ 	if (fs->cwd == NULL) {
+ 		talloc_free(fs);
+diff -ru a/src/tracee/tracee.h b/src/tracee/tracee.h
+--- a/src/tracee/tracee.h	2026-12-27 20:43:02
++++ b/src/tracee/tracee.h	2026-12-27 20:43:17
+@@ -70,6 +70,11 @@
+ 	 * it, getcwd(2) keeps reporting its path, although that path
+ 	 * leads elsewhere now: under the mount.  */
+ 	char *covered_cwd;
++
++	/* GuestDroid: emulated mount name-space this one belongs to, 0
++	 * for the initial one; a new one per unshare(CLONE_NEWNS).  See
++	 * readlink of /proc/<pid>/ns/mnt in exit.c.  */
++	unsigned int mntns_id;
+ } FileSystemNameSpace;
+ 
+ /* Virtual heap, emulated with a regular memory mapping.  */

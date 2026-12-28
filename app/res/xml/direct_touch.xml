@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SandFly direct touch: touches on the guest display go to the guest, where its own screen
+     reader handles them. -->
+<direct-touch>
+    <area activity=".MainActivity" view="@id/guest_display" />
+</direct-touch>

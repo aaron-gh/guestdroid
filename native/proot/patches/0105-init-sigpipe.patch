@@ -1,0 +1,19 @@
+--- a/src/tracee/event.c	2026-12-27 15:28:41
++++ b/src/tracee/event.c	2026-12-27 15:28:41
+@@ -909,6 +909,16 @@
+ 		}
+ 
+ 		default:
++			/* GuestDroid (PROOT_INIT_NO_SIGPIPE set): the first tracee, an
++			 * Android init, writes replies to property clients that may have
++			 * closed their socket; on a device the write would fail the
++			 * same way but init must not end.  Its SIGPIPE is dropped.  */
++			if (signal == SIGPIPE && tracee->vpid == 1
++			    && getenv("PROOT_INIT_NO_SIGPIPE") != NULL) {
++				signal = 0;
++				break;
++			}
++
+ 			/* Deliver this signal as-is,
+ 			 * unless we're chaining syscall.  */
+ 			if (tracee->chain.syscalls != NULL || tracee->restore_original_regs_after_seccomp_event) {

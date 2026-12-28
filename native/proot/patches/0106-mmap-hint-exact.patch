@@ -1,0 +1,24 @@
+--- a/src/syscall/enter.c	2026-12-27 16:04:22
++++ b/src/syscall/enter.c	2026-12-27 16:04:22
+@@ -2652,6 +2652,21 @@
+ 		break;
+ 	}
+ 
++	/* GuestDroid (PROOT_MMAP_HINT_EXACT set): an mmap hint in the range of
++	 * ART boot images (0x60000000 to 0x80000000) must be taken exactly.
++	 * Linux 5.18 and later pad file mappings of 2 MiB or more by 2 MiB to
++	 * align them for huge pages, and refuse a hint whose gap is free but
++	 * shorter than the padded length; ART then cannot use the boot image.
++	 * MAP_FIXED_NOREPLACE maps at the hint or fails as an occupied range
++	 * would.  Only calls the supervisor's filter traces (SECCOMP_RET_TRACE)
++	 * get here.  */
++	if (syscall_number == PR_mmap && getenv("PROOT_MMAP_HINT_EXACT") != NULL) {
++		word_t addr = peek_reg(tracee, CURRENT, SYSARG_1);
++		word_t mflags = peek_reg(tracee, CURRENT, SYSARG_4);
++		if (addr >= 0x60000000 && addr < 0x80000000 && (mflags & (0x10 | 0x100000)) == 0)
++			poke_reg(tracee, SYSARG_4, mflags | 0x100000); /* MAP_FIXED_NOREPLACE */
++	}
++
+ 	/* Translate input arguments. */
+ 	switch (syscall_number) {
+ 	default:

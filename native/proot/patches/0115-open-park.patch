@@ -1,0 +1,48 @@
+diff -ru a/src/syscall/enter.c b/src/syscall/enter.c
+--- a/src/syscall/enter.c	2026-12-28 11:07:14
++++ b/src/syscall/enter.c	2026-12-28 11:07:14
+@@ -3746,6 +3746,18 @@
+ 		if (status < 0)
+ 			break;
+ 
++		/* GuestDroid: an open of a path listed in PROOT_OPEN_PARK
++		 * (separated by colons) never returns.  Android emulator
++		 * clients (ro.kernel.qemu=1) retry opening /dev/qemu_pipe
++		 * every 100 ms when it fails, and ClipboardService writes
++		 * each clip to the pipe it opened, holding its lock: held
++		 * here, they wait without using the CPU and nothing is
++		 * written.  The thread ends with its process.  */
++		if (path[0] == '/' && path_listed(getenv("PROOT_OPEN_PARK"), path)) {
++			tracee->parked = true;
++			break;
++		}
++
+ 		if (tracee->execfn_addr != 0 && strcmp(path, "/proc/self/auxv") == 0) {
+ 			tracee->sysexit_pending = true;
+ 			tracee->restart_how = PTRACE_SYSCALL;
+diff -ru a/src/tracee/event.c b/src/tracee/event.c
+--- a/src/tracee/event.c	2026-12-28 11:07:14
++++ b/src/tracee/event.c	2026-12-28 11:07:14
+@@ -449,6 +449,8 @@
+ 		}
+ 
+ 		signal = handle_tracee_event(tracee, tracee_status);
++		if (tracee->parked && WIFSTOPPED(tracee_status))
++			continue;
+ 		(void) restart_tracee(tracee, signal);
+ 	}
+ 
+diff -ru a/src/tracee/tracee.h b/src/tracee/tracee.h
+--- a/src/tracee/tracee.h	2026-12-28 11:07:14
++++ b/src/tracee/tracee.h	2026-12-28 11:07:14
+@@ -117,6 +117,10 @@
+ 	/* Is it currently running or not?  */
+ 	bool running;
+ 
++	/* GuestDroid: held in an open(2) of a path listed in
++	 * PROOT_OPEN_PARK, never restarted (see translate_syscall_enter).  */
++	bool parked;
++
+ 	/* Is this tracee ready to be freed?  TODO: move to a list
+ 	 * dedicated to terminated tracees instead.  */
+ 	bool terminated;

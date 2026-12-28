@@ -1,0 +1,54 @@
+diff -ruN pa2/src/tracee/seccomp.c pb2/src/tracee/seccomp.c
+--- a/src/tracee/seccomp.c	2026-12-27 11:19:01
++++ b/src/tracee/seccomp.c	2026-12-27 11:19:01
+@@ -285,6 +285,38 @@
+ 	handle_seccomp_event_common(tracee);
+ }
+ 
++/* GuestDroid (PROOT_CRED_IOCTL set): the guest's credential calls belong to the supervisor
++ * that answers them through seccomp user notifications. When Android's app policy traps one,
++ * run it again as ioctl(arg0, _IO('g', raw syscall number), arg1, arg2, arg3): the policy
++ * allows ioctl and the supervisor's filter notifies on type 'g'.  */
++static bool cred_ioctl_carrier(Tracee *tracee, Sysnum sysnum)
++{
++	word_t raw;
++
++	switch (sysnum) {
++	case PR_setuid: case PR_setgid: case PR_setreuid: case PR_setregid:
++	case PR_setresuid: case PR_setresgid: case PR_setfsuid: case PR_setfsgid:
++	case PR_setgroups: case PR_getgroups: case PR_capset: case PR_capget:
++	case PR_getuid: case PR_geteuid: case PR_getgid: case PR_getegid:
++	case PR_getresuid: case PR_getresgid:
++		break;
++	default:
++		return false;
++	}
++	if (getenv("PROOT_CRED_IOCTL") == NULL)
++		return false;
++	raw = peek_reg(tracee, CURRENT, SYSARG_NUM);
++	if (raw > 0xff)
++		return false;
++	poke_reg(tracee, SYSARG_5, peek_reg(tracee, CURRENT, SYSARG_4));
++	poke_reg(tracee, SYSARG_4, peek_reg(tracee, CURRENT, SYSARG_3));
++	poke_reg(tracee, SYSARG_3, peek_reg(tracee, CURRENT, SYSARG_2));
++	poke_reg(tracee, SYSARG_2, ('g' << 8) | raw);
++	set_sysnum(tracee, PR_ioctl);
++	restart_syscall_after_seccomp(tracee);
++	return true;
++}
++
+ static int handle_seccomp_event_common(Tracee *tracee)
+ {
+ 	int ret;
+@@ -292,6 +324,11 @@
+ 	Sysnum sysnum = get_sysnum(tracee, CURRENT);
+ 
+ 	sysnum = get_sysnum(tracee, CURRENT);
++
++	if (cred_ioctl_carrier(tracee, sysnum)) {
++		VERBOSE(tracee, 4, "credential call %d passed to the supervisor", (int) sysnum);
++		return 0;
++	}
+ 
+ 	status = notify_extensions(tracee, SIGSYS_OCC, 0, 0);
+ 	if (status < 0) {

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GuestDroid network: registers the guest's network with ConnectivityService (installed into the
+     guest as a privileged app signed with the AOSP test platform key of the SDK images). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.aaron_gh.guestdroid.net">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="24" />
+    <uses-permission android:name="android.permission.CONNECTIVITY_INTERNAL" />
+    <uses-permission android:name="android.permission.NETWORK_FACTORY" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application android:label="GuestDroid network" android:persistent="true"
+        android:directBootAware="true" android:hasCode="true"
+        android:name="io.github.aaron_gh.guestdroid.net.NetApp" />
+</manifest>

@@ -1,0 +1,5 @@
+Headers from AOSP android-7.1.1_r6 (Apache License 2.0), unmodified, for building guest
+HAL modules against the Android 7.1 ABI:
+  hardware/libhardware: include/hardware/{audio.h,audio_effect.h,hardware.h,hwcomposer.h,hwcomposer_defs.h,gralloc.h,fb.h}
+  system/media: audio/include/system/audio.h
+  system/core: include/cutils/{bitops.h,native_handle.h}, include/system/{graphics.h,window.h}

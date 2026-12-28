@@ -1,0 +1,15 @@
+# Build output and downloaded sources
+/build/
+/third_party/
+
+# Assistant and agent files
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+.claude/
+.agents/
+.cursor/
+.codex/
+
+# System files
+.DS_Store

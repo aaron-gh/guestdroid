@@ -1,0 +1,47 @@
+--- a/src/path/path.c	2026-12-27 14:28:32
++++ b/src/path/path.c	2026-12-27 14:28:32
+@@ -648,6 +648,35 @@
+ 	strcpy(result, mapped);
+ }
+ 
++/* GuestDroid (PROOT_QTAGUID_DIR set): /proc/net/xt_qtaguid (also through /proc/self and
++ * /proc/<pid>) is that directory. Recent kernels have no xt_qtaguid, and Android 8's network
++ * services need it to exist. Matched before canonicalization: the host has no such path.  */
++static bool map_qtaguid(const char *path, char result[PATH_MAX])
++{
++	static const char *dir;
++	static bool checked;
++	const char *p;
++
++	if (!checked) {
++		dir = getenv("PROOT_QTAGUID_DIR");
++		checked = true;
++	}
++	if (dir == NULL || strncmp(path, "/proc/", 6) != 0)
++		return false;
++	p = path + 6;
++	if (strncmp(p, "self/", 5) == 0)
++		p += 5;
++	else if (*p >= '0' && *p <= '9') {
++		while (*p >= '0' && *p <= '9')
++			p++;
++		if (*p++ != '/')
++			return false;
++	}
++	if (strncmp(p, "net/xt_qtaguid", 14) != 0 || (p[14] != '\0' && p[14] != '/'))
++		return false;
++	return snprintf(result, PATH_MAX, "%s%s", dir, p + 14) < PATH_MAX;
++}
++
+ int translate_path(Tracee *tracee, char result[PATH_MAX], int dir_fd,
+ 		const char *user_path, bool deref_final)
+ {
+@@ -702,6 +731,8 @@
+ 	status = join_paths(2, joined_path, result, user_path);
+ 	if (status < 0)
+ 		return status;
++	if (map_qtaguid(joined_path, result))
++		goto skip;
+ 	strcpy(result, "/");
+ 
+ 	/* Canonicalize regarding the new root. */
