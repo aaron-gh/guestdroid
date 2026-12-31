@@ -18,7 +18,7 @@ echo "Built $lib/audio.primary.gd.so"
 obj=$(mktemp -d)
 "$cc24" -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-gnu-designator -I"$here/aosp-include" \
 	-o "$obj/hwc1.o" "$here/hwcomposer/hwcomposer.c"
-"$cc24" -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-gnu-designator -I"$here/aosp-include-11" \
+"$cc24" -c -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-gnu-designator -I"$here/aosp-include-11" -I"$here/gralloc" -I"$here/gralloc5" \
 	-o "$obj/hwc2.o" "$here/hwcomposer/hwc2.c"
 "$cc24" -Wl,-z,max-page-size=16384 -shared -o "$lib/hwcomposer.gd.so" "$obj/hwc1.o" "$obj/hwc2.o" -ldl
 rm -rf "$obj"
@@ -40,6 +40,31 @@ for m in power sensors; do
 		-o "$lib/$m.gd.so" "$here/$m/$m.c"
 	echo "Built $lib/$m.gd.so"
 done
+# Gralloc 0 module for the composer service with buffers from the phone's allocator (native/gralloc).
+"$cc24" -Wl,-z,max-page-size=16384 -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -I"$here/aosp-include" -I"$here/gralloc5" \
+	-o "$lib/gralloc.gdhost.so" "$here/gralloc/gralloc_host.c" -ldl
+echo "Built $lib/gralloc.gdhost.so"
+# The phone's mapper under its own name, importing the handles of older guests' gralloc (native/gralloc).
+"$cc" -Wl,-z,max-page-size=16384 -std=c2x -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -I"$here/aosp-include-17" \
+	-o "$lib/mapper.gdwrap.so" "$here/gralloc/mapper_wrap.c" -ldl
+echo "Built $lib/mapper.gdwrap.so"
+# Compatibility libraries for the phone's GPU driver in older guests (native/compat).
+"$(dirname "$cc")/aarch64-linux-android29-clang" -Wl,-z,max-page-size=16384 -shared -fPIC -O2 -Wall -Wextra \
+	-Wl,-soname,lgdbinder_ndk.so -Wl,--version-script,"$here/compat/binder_ndk.map" \
+	-o "$lib/lgdbinder_ndk.so" "$here/compat/binder_ndk.c" -lbinder_ndk -ldl
+echo "Built $lib/lgdbinder_ndk.so"
+"$cc24" -Wl,-z,max-page-size=16384 -shared -fPIC -O2 -Wall -Wextra \
+	-Wl,-soname,lgdlog.so -Wl,--version-script,"$here/compat/log.map" -o "$lib/lgdlog.so" "$here/compat/log.c" -llog -ldl
+echo "Built $lib/lgdlog.so"
+# libc's unwinder (Android 11): LLVM's libunwind with its symbols renamed gdu_*, under lgdc.so's own.
+tc=$(dirname "$cc"); unw=$(find "$tc/../lib/clang" -path "*aarch64*" -name libunwind.a | head -1)
+uobj=$(mktemp -d)
+set -- $("$tc/llvm-nm" "$unw" 2>/dev/null | awk '$2 ~ /[TtDdBbRrWw]/ {print $3}' | grep -E '^_Unwind_|^__unw_' | sort -u | sed 's/.*/--redefine-sym=&=gdu&/')
+"$tc/llvm-objcopy" "$@" "$unw" "$uobj/libgdunwind.a"
+"$cc24" -Wl,-z,max-page-size=16384 -shared -fPIC -O2 -Wall -Wextra -Wl,-soname,lgdc.so -Wl,--version-script,"$here/compat/c.map" \
+	-o "$lib/lgdc.so" "$here/compat/c.c" -Wl,--whole-archive "$uobj/libgdunwind.a" -Wl,--no-whole-archive
+rm -rf "$uobj"
+echo "Built $lib/lgdc.so"
 # Vibrator: the legacy module (Android 7 to 10) and the AIDL service (11 and later); both send
 # vibrations to the host (native/vibrator).
 "$cc24" -Wl,-z,max-page-size=16384 -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -I"$here/aosp-include" \

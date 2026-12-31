@@ -2,7 +2,11 @@
  * Android 17 guests, whose libui allocates only through gralloc 4 or 5 and whose own allocators
  * need the emulator's GPU. Buffers are memfds (gd_buffer.h); the mapper is mapper.gd.so.
  * Written against libbinder_ndk without generated AIDL code: the parcels follow the NDK backend
- * (parcelables: a non-null marker, then their size and fields). */
+ * (parcelables: a non-null marker, then their size and fields).
+ *
+ * With the phone's GPU driver in the guest (HostGpu.java), buffers come from the phone's allocator
+ * through the host app's buffer service (/dev/gdgralloc, gd_hostbuf.h), and the mapper is the
+ * phone's, named in /vendor/etc/gd-hostgpu-mapper. */
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -11,8 +15,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <android/binder_ibinder.h>
@@ -21,6 +28,7 @@
 #include <android/log.h>
 
 #include "gd_buffer.h"
+#include "gd_hostbuf.h"
 
 #define TAG "gd-allocator"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -135,11 +143,135 @@ static binder_status_t write_ok(AParcel *out) {
 	return r;
 }
 
+/* ---- buffers from the host (gd_hostbuf.h) ---- */
+
+static int host_fd = -1;           /* connection to the host's buffer service, or -1 */
+static char host_mapper[32];       /* the phone's mapper suffix */
+static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct host_buffer {
+	struct gd_hostbuf_reply r;
+	int fds[GD_HOSTBUF_MAX_FDS];
+	int ints[GD_HOSTBUF_MAX_INTS];
+};
+
+static bool host_open(void) {
+	FILE *f = fopen("/vendor/etc/gd-hostgpu-mapper", "re");
+	if (!f) return false;
+	bool ok = fgets(host_mapper, sizeof host_mapper, f) != NULL;
+	fclose(f);
+	host_mapper[strcspn(host_mapper, "\n")] = 0;
+	if (!ok || !host_mapper[0]) return false;
+	int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_un a = { .sun_family = AF_UNIX, .sun_path = "/dev/gdgralloc" };
+	if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof a) < 0) {
+		LOGE("/dev/gdgralloc: %s", strerror(errno));
+		if (s >= 0) close(s);
+		return false;
+	}
+	host_fd = s;
+	return true;
+}
+
+/* One reply: the header with its descriptors, then the ints. */
+static int host_recv(struct host_buffer *b) {
+	char ctl[CMSG_SPACE(GD_HOSTBUF_MAX_FDS * sizeof(int))];
+	struct iovec iov = { &b->r, sizeof b->r };
+	struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl };
+	if (recvmsg(host_fd, &m, MSG_WAITALL | MSG_CMSG_CLOEXEC) != sizeof b->r) return -1;
+	int nfds = 0;
+	for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+		if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+		nfds = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+		if (nfds > GD_HOSTBUF_MAX_FDS) nfds = GD_HOSTBUF_MAX_FDS;
+		memcpy(b->fds, CMSG_DATA(c), (size_t)nfds * sizeof(int));
+	}
+	if (b->r.num_fds != (uint32_t)nfds || b->r.num_ints > GD_HOSTBUF_MAX_INTS) {
+		for (int i = 0; i < nfds; i++) close(b->fds[i]);
+		return -1;
+	}
+	if (b->r.num_ints &&
+	    recv(host_fd, b->ints, b->r.num_ints * sizeof(int), MSG_WAITALL) != (ssize_t)(b->r.num_ints * sizeof(int))) {
+		for (int i = 0; i < nfds; i++) close(b->fds[i]);
+		return -1;
+	}
+	return 0;
+}
+
+static bool host_send(uint32_t op, const struct desc *d, uint32_t count) {
+	struct gd_hostbuf_req q = { .magic = GD_HOSTBUF_MAGIC, .op = op, .width = (uint32_t)d->width,
+	                            .height = (uint32_t)d->height, .layers = d->layers > 0 ? (uint32_t)d->layers : 1,
+	                            .format = (uint32_t)d->format, .usage = (uint64_t)d->usage, .count = count };
+	return send(host_fd, &q, sizeof q, MSG_NOSIGNAL) == sizeof q;
+}
+
+static bool host_supported(const struct desc *d) {
+	struct host_buffer b;
+	pthread_mutex_lock(&host_lock);
+	bool ok = host_send(GD_HOSTBUF_SUPPORTED, d, 0) && host_recv(&b) == 0 && b.r.status == 1;
+	pthread_mutex_unlock(&host_lock);
+	return ok;
+}
+
+static binder_status_t host_allocate2(const struct desc *d, int32_t count, AParcel *out) {
+	struct host_buffer *bufs = calloc((size_t)(count > 0 ? count : 1), sizeof *bufs);
+	if (!bufs) return write_error(out, NO_RESOURCES);
+	int got = 0, err = 0;
+	pthread_mutex_lock(&host_lock);
+	if (!host_send(GD_HOSTBUF_ALLOCATE, d, (uint32_t)count)) err = 1;
+	for (; !err && got < count; got++) {
+		if (host_recv(&bufs[got]) < 0) { err = 1; break; }
+		if (bufs[got].r.status != 0) {
+			/* The host answers each buffer; the rest still arrive. */
+			err = 2;
+			for (int k = got + 1; k < count; k++) {
+				struct host_buffer x;
+				if (host_recv(&x) < 0) break;
+				for (uint32_t i = 0; i < x.r.num_fds; i++) close(x.fds[i]);
+			}
+			break;
+		}
+	}
+	pthread_mutex_unlock(&host_lock);
+	if (err) {
+		LOGE("host buffer %dx%d format %#x usage %#llx (%s): %s", d->width, d->height, d->format,
+		     (unsigned long long)d->usage, d->name, err == 1 ? "no reply" : "not allocated");
+		for (int i = 0; i < got; i++)
+			for (uint32_t k = 0; k < bufs[i].r.num_fds; k++) close(bufs[i].fds[k]);
+		free(bufs);
+		return write_error(out, err == 1 ? NO_RESOURCES : UNSUPPORTED);
+	}
+	write_ok(out);
+	/* AllocationResult { int stride; NativeHandle[] buffers; } */
+	AParcel_writeInt32(out, 1);
+	int32_t start = AParcel_getDataPosition(out);
+	AParcel_writeInt32(out, 0);
+	AParcel_writeInt32(out, (int32_t)bufs[0].r.stride);
+	AParcel_writeInt32(out, count);
+	for (int i = 0; i < count; i++) {
+		/* NativeHandle { ParcelFileDescriptor[] fds; int[] ints; } */
+		AParcel_writeInt32(out, 1);
+		int32_t hstart = AParcel_getDataPosition(out);
+		AParcel_writeInt32(out, 0);
+		AParcel_writeInt32(out, (int32_t)bufs[i].r.num_fds);
+		for (uint32_t k = 0; k < bufs[i].r.num_fds; k++) {
+			AParcel_writeParcelFileDescriptor(out, bufs[i].fds[k]); /* duplicated into the parcel */
+			close(bufs[i].fds[k]);
+		}
+		AParcel_writeInt32Array(out, bufs[i].ints, (int32_t)bufs[i].r.num_ints);
+		write_size(out, hstart);
+	}
+	write_size(out, start);
+	free(bufs);
+	return STATUS_OK;
+}
+
 static binder_status_t allocate2(const AParcel *in, AParcel *out) {
 	struct desc d;
 	int32_t count;
 	if (read_desc(in, &d) != STATUS_OK || AParcel_readInt32(in, &count) != STATUS_OK || count < 0 || count > 64)
 		return write_error(out, BAD_DESCRIPTOR);
+	if (host_fd >= 0) return host_allocate2(&d, count, out);
 	uint32_t stride;
 	size_t size;
 	if (layout(&d, &stride, &size) < 0) {
@@ -194,12 +326,14 @@ static binder_status_t on_transact(AIBinder *binder, transaction_code_t code, co
 		struct desc d;
 		uint32_t stride;
 		size_t size;
-		bool ok = read_desc(in, &d) == STATUS_OK && layout(&d, &stride, &size) == 0;
+		bool ok = read_desc(in, &d) == STATUS_OK &&
+		          (host_fd >= 0 ? host_supported(&d) : layout(&d, &stride, &size) == 0);
 		write_ok(out);
 		return AParcel_writeBool(out, ok);
 	}
 	case GET_IMAPPER_SUFFIX:
 		write_ok(out);
+		if (host_fd >= 0) return AParcel_writeString(out, host_mapper, (int32_t)strlen(host_mapper));
 		return AParcel_writeString(out, "gd", 2);
 	case GET_INTERFACE_VERSION:
 		write_ok(out);
@@ -227,6 +361,7 @@ int main(void) {
 		LOGE("libbinder_ndk: %s", dlerror());
 		return 1;
 	}
+	if (host_open()) LOGI("buffers from the host; mapper %s", host_mapper);
 	AIBinder_Class *cls = AIBinder_Class_define(kDescriptor, on_create, on_destroy, on_transact);
 	AIBinder *binder = AIBinder_new(cls, NULL);
 	mark_vintf(binder);

@@ -4,6 +4,8 @@
  * layer is composed by SurfaceFlinger (client composition), and presentDisplay() copies the client
  * target buffer, a gralloc.default buffer (private_handle_t: an ashmem descriptor), into the
  * framebuffer and pans it so gdsup shows the frame. Vsync events come from a 60 Hz timer thread.
+ * With the phone's GPU driver in the guest (HostGpu.java) the client target is a buffer from the
+ * phone's allocator, read through the phone's mapper (gd_hostmapper.h).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -17,11 +19,15 @@
 #include <linux/fb.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 
 #include <hardware/hwcomposer2.h>
 
 #include "hwc2.h"
+#include "gd_hostbuf.h"
+#include "gd_hostmapper.h"
 
 #define DISPLAY 0
 #define CONFIG 0
@@ -31,6 +37,13 @@ struct layer {
 	hwc2_layer_t id;
 	int32_t requested;  /* composition type SurfaceFlinger asked for */
 	bool changed;       /* validate() changed it to client composition */
+};
+
+/* Client targets from the phone's allocator, imported, by descriptor identity. */
+struct host_mapping {
+	dev_t dev;
+	ino_t ino;
+	gdm_buffer buffer;
 };
 
 /* Mapped client target buffers, by descriptor identity. */
@@ -63,6 +76,10 @@ struct gd_hwc2 {
 	int32_t dpi_x, dpi_y;
 	struct mapping maps[8];
 	int nmaps;
+	struct host_mapping host[8];
+	int nhost;
+	int present_fd;     /* connection to the host's buffer service for direct frames, or -1 */
+	bool present_off;   /* the host cannot show frames directly: copy them */
 };
 
 static struct gd_hwc2 *dev_of(hwc2_device_t *d) { return (struct gd_hwc2 *)d; }
@@ -305,12 +322,14 @@ static int32_t get_release_fences(hwc2_device_t *d, hwc2_display_t display, uint
 	return HWC2_ERROR_NONE;
 }
 
-/* The mapping of a gralloc.default buffer: one descriptor, then magic, flags, size, offset. */
+/* The mapping of a client target, a gralloc.default buffer: one descriptor, then magic, flags,
+ * size, offset; rows of width * 4 bytes. */
 static uint8_t *map_buffer(struct gd_hwc2 *h, buffer_handle_t b, size_t *offset) {
 	if (!b || b->numFds < 1 || b->numInts < 4) return NULL;
 	int fd = b->data[0];
 	size_t size = (size_t)b->data[b->numFds + 2];
 	*offset = (size_t)b->data[b->numFds + 3];
+	if (*offset + (size_t)h->width * 4 * h->height > size) return NULL;
 	struct stat st;
 	if (fstat(fd, &st) < 0) return NULL;
 	for (int i = 0; i < h->nmaps; i++)
@@ -326,19 +345,99 @@ static uint8_t *map_buffer(struct gd_hwc2 *h, buffer_handle_t b, size_t *offset)
 	return m;
 }
 
+/* A client target from the phone's allocator, imported with the phone's mapper (by descriptor
+ * identity: SurfaceFlinger cycles through a few). */
+static gdm_buffer host_buffer(struct gd_hwc2 *h, buffer_handle_t b) {
+	struct stat st;
+	if (!b || b->numFds < 1 || fstat(b->data[0], &st) < 0) return NULL;
+	for (int i = 0; i < h->nhost; i++)
+		if (h->host[i].dev == st.st_dev && h->host[i].ino == st.st_ino) return h->host[i].buffer;
+	gdm_buffer imported = NULL;
+	if (gdm_get()->importBuffer(b, &imported) != 0 || !imported) return NULL;
+	if (h->nhost == (int)(sizeof h->host / sizeof h->host[0])) {
+		gdm_get()->freeBuffer(h->host[0].buffer);
+		memmove(&h->host[0], &h->host[1], sizeof h->host[0] * (size_t)(h->nhost - 1));
+		h->nhost--;
+	}
+	h->host[h->nhost++] = (struct host_mapping){ st.st_dev, st.st_ino, imported };
+	return imported;
+}
+
+/* Has the host show a client target from its allocator directly (GD_HOSTBUF_PRESENT): 0 and the
+ * release fence of the frame shown before (or -1) in *fence, or -1 (copy the frame instead). */
+static int host_present(struct gd_hwc2 *h, buffer_handle_t b, int32_t *fence) {
+	if (h->present_off || b->numFds < 1 || b->numFds > GD_HOSTBUF_MAX_FDS || b->numInts > GD_HOSTBUF_MAX_INTS) return -1;
+	if (h->present_fd < 0) {
+		int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		struct sockaddr_un a = { .sun_family = AF_UNIX, .sun_path = "/dev/gdgralloc" };
+		if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof a) < 0) {
+			if (s >= 0) close(s);
+			h->present_off = true;
+			return -1;
+		}
+		h->present_fd = s;
+	}
+	struct gd_hostbuf_req q = { .magic = GD_HOSTBUF_MAGIC, .op = GD_HOSTBUF_PRESENT,
+	                            .num_fds = (uint32_t)b->numFds, .num_ints = (uint32_t)b->numInts };
+	struct iovec iov[2] = { { &q, sizeof q }, { (void *)(b->data + b->numFds), (size_t)b->numInts * sizeof(int) } };
+	char ctl[CMSG_SPACE(GD_HOSTBUF_MAX_FDS * sizeof(int))];
+	struct msghdr m = { .msg_iov = iov, .msg_iovlen = 2, .msg_control = ctl,
+	                    .msg_controllen = CMSG_SPACE((size_t)b->numFds * sizeof(int)) };
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&m);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type = SCM_RIGHTS;
+	cm->cmsg_len = CMSG_LEN((size_t)b->numFds * sizeof(int));
+	memcpy(CMSG_DATA(cm), b->data, (size_t)b->numFds * sizeof(int));
+	struct gd_hostbuf_reply r;
+	char rctl[CMSG_SPACE(sizeof(int))];
+	struct iovec riov = { &r, sizeof r };
+	struct msghdr rm = { .msg_iov = &riov, .msg_iovlen = 1, .msg_control = rctl, .msg_controllen = sizeof rctl };
+	if (sendmsg(h->present_fd, &m, MSG_NOSIGNAL) < 0 || recvmsg(h->present_fd, &rm, MSG_WAITALL | MSG_CMSG_CLOEXEC) != sizeof r) {
+		close(h->present_fd);
+		h->present_fd = -1;
+		return -1;
+	}
+	int f = -1;
+	for (struct cmsghdr *c = CMSG_FIRSTHDR(&rm); c; c = CMSG_NXTHDR(&rm, c))
+		if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(&f, CMSG_DATA(c), sizeof f);
+	if (r.status != 0) {
+		if (f >= 0) close(f);
+		return -1;
+	}
+	*fence = f;
+	return 0;
+}
+
+static void copy_rows(struct gd_hwc2 *h, const uint8_t *src, size_t pitch) {
+	size_t row = (size_t)h->width * 4;
+	for (uint32_t y = 0; y < h->height; y++)
+		memcpy(h->fb + (size_t)y * h->line_length, src + (size_t)y * pitch, row);
+}
+
 static int32_t present_display(hwc2_device_t *d, hwc2_display_t display, int32_t *fence) {
 	struct gd_hwc2 *h = dev_of(d);
 	CHECK_DISPLAY(display);
 	*fence = -1;
-	size_t off = 0;
-	uint8_t *src = map_buffer(h, h->target, &off);
-	if (src && h->fb) {
-		size_t row = (size_t)h->width * 4;
-		for (uint32_t y = 0; y < h->height; y++)
-			memcpy(h->fb + (size_t)y * h->line_length, src + off + (size_t)y * row, row);
-		struct fb_var_screeninfo v;
-		if (ioctl(h->fbfd, FBIOGET_VSCREENINFO, &v) == 0) ioctl(h->fbfd, FBIOPAN_DISPLAY, &v);
+	if (!h->fb || !h->target) return HWC2_ERROR_NONE;
+	if (gdm_get() && host_present(h, h->target, fence) == 0) return HWC2_ERROR_NONE;
+	gdm_buffer hb = gdm_get() ? host_buffer(h, h->target) : NULL;
+	if (hb) {
+		void *src = NULL;
+		int32_t stride = gdm_stride(hb);
+		struct gdm_rect all = { 0, 0, (int32_t)h->width, (int32_t)h->height };
+		if (stride >= (int32_t)h->width && gdm_get()->lock(hb, 0x3 /* CPU_READ_OFTEN */, all, -1, &src) == 0) {
+			copy_rows(h, src, (size_t)stride * 4);
+			int release = -1;
+			gdm_get()->unlock(hb, &release);
+			gdm_wait_fence(release);
+		}
+	} else {
+		size_t off = 0;
+		uint8_t *src = map_buffer(h, h->target, &off);
+		if (src) copy_rows(h, src + off, (size_t)h->width * 4);
 	}
+	struct fb_var_screeninfo v;
+	if (ioctl(h->fbfd, FBIOGET_VSCREENINFO, &v) == 0) ioctl(h->fbfd, FBIOPAN_DISPLAY, &v);
 	return HWC2_ERROR_NONE;
 }
 
@@ -675,6 +774,7 @@ static int gd_hwc2_close(hw_device_t *d) {
 
 int gd_hwc2_open(const hw_module_t *module, hw_device_t **device) {
 	struct gd_hwc2 *h = calloc(1, sizeof *h);
+	if (h) h->present_fd = -1;
 	if (!h) return -ENOMEM;
 	h->fbfd = open("/dev/graphics/fb0", O_RDWR | O_CLOEXEC);
 	struct fb_var_screeninfo v;

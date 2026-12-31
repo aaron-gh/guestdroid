@@ -395,7 +395,9 @@ if [ "$API" -ge 26 ]; then
 fi
 # Android 17: libui allocates and maps only through gralloc 4 or 5; GuestDroid's gralloc 5
 # (native/gralloc5: an IAllocator service and mapper.gd.so) takes the place of the image's.
-if [ "$API" -ge 37 ] && [ -f "$R/.gd/lib/mapper.gd.so" ]; then
+# Android 14 to 16 with the phone's GPU driver too: the driver finds only buffers imported by the
+# phone's mapper, which libui uses directly with gralloc 5.
+if { [ "$API" -ge 37 ] || { [ "$API" -ge 34 ] && [ -n "${GD_HOST_MAPPER:-}" ]; }; } && [ -f "$R/.gd/lib/mapper.gd.so" ]; then
 	# The image's allocator (minigbm, defined in its device rc files too) needs the emulator's GPU.
 	for f in "$R"/vendor/etc/init/allocator.rc "$R"/vendor/etc/init/hw/init.ranchu.rc; do
 		if [ -f "$f" ] && ! grep -q '# gd: allocator disabled' "$f"; then
@@ -435,6 +437,37 @@ RC5
     </hal>
 </manifest>
 XML
+	# With the phone's GPU driver (below), the allocator service names the phone's mapper.
+	if [ -n "${GD_HOST_MAPPER:-}" ]; then
+		sed -i "s|<instance>gd</instance>|<instance>$GD_HOST_MAPPER</instance>|" "$R/vendor/etc/vintf/manifest/gd-gralloc5.xml"
+	fi
+elif [ "$API" -ge 34 ]; then
+	# Android 14 to 16 without the phone's GPU driver: no gralloc 5 left from a start with it (libui
+	# would wait for its allocator service).
+	rm -f "$R/vendor/etc/vintf/manifest/gd-gralloc5.xml" "$R/vendor/etc/init/android.hardware.graphics.allocator-service.gd.rc"
+	if [ -f "$R/.gd/disabled-init/android.hardware.graphics.allocator@2.0-service.rc" ]; then
+		mv "$R/.gd/disabled-init/android.hardware.graphics.allocator@2.0-service.rc" "$R/vendor/etc/init/"
+	fi
+fi
+# The phone's GPU driver (HostGpu.java put it in /vendor/lib64; GD_HOST_* name it). Buffers come from
+# the phone's allocator: through gralloc.gdhost.so, the gralloc 0 module of libui (Android 7), of
+# the gralloc 2.0 allocator and mapper (Android 8 to 16) and of the composer service's mapper
+# (Android 17, whose allocator service asks the host itself); the phone's mapper, named in
+# /vendor/etc/gd-hostgpu-mapper, maps them.
+if [ -n "${GD_HOST_MAPPER:-}" ] && [ -f "$R/vendor/lib64/hw/mapper.$GD_HOST_MAPPER.so" ] && [ -f "$R/.gd/lib/gralloc.gdhost.so" ]; then
+	mkdir -p "$R/vendor/etc"
+	echo "$GD_HOST_MAPPER" > "$R/vendor/etc/gd-hostgpu-mapper"
+	cp "$R/.gd/lib/gralloc.gdhost.so" "$HW/"
+	# Android 10 and earlier: libbinder_ndk is not among the system libraries vendor code may use
+	# (it is from Android 11); the driver links it. Added to those lists (the ones with libsync.so).
+	for f in "$R"/system/etc/ld.config.*.txt; do
+		if [ -f "$f" ]; then
+			sed -i '/^namespace\.[a-z_]*\.link\.[a-z_]*\.shared_libs *[+]*= .*libsync\.so/{/libbinder_ndk\.so/!s/$/:libbinder_ndk.so/}' "$f"
+		fi
+	done
+else
+	rm -f "$R/vendor/etc/gd-hostgpu-mapper" "$HW/gralloc.gdhost.so"
+	GD_HOST_EGL=
 fi
 if [ -n "${COMPOSER21:-}" ]; then
 	cat > "$R/vendor/etc/vintf/manifest/gd-composer21.xml" <<XML
@@ -566,10 +599,41 @@ if [ "$API" -ge 33 ]; then
 	# Android 17: netd is disabled until the loader has run, which starts it.
 	printf '\non load-bpf-programs\n    setprop bpf.progs_loaded 1\n    start netd\n' >> "$R/init.gd.rc"
 fi
+# Read-only properties take the first value set, and the image's property files come before
+# init.gd.rc (e.g. ro.hardware.gralloc=ranchu): the phone's GPU driver changes them in those files,
+# keeping the original lines in .gd/prop-orig ("file|line") to restore without it.
+PROPFILES="system/build.prop system/etc/prop.default vendor/build.prop vendor/default.prop vendor/odm/etc/build.prop odm/etc/build.prop product/etc/build.prop system_ext/etc/build.prop"
+gd_prop_override() { # NAME VALUE
+	for f in $PROPFILES; do
+		[ -f "$R/$f" ] && grep -q "^$1=" "$R/$f" || continue
+		grep -q "^$f|$1=" "$R/.gd/prop-orig" 2>/dev/null || grep "^$1=" "$R/$f" | sed "s#^#$f|#" >> "$R/.gd/prop-orig"
+		sed -i "s#^$1=.*#$1=$2#" "$R/$f"
+	done
+}
+gd_prop_restore_all() {
+	[ -f "$R/.gd/prop-orig" ] || return 0
+	while IFS='|' read -r f line; do
+		[ -f "$R/$f" ] && sed -i "s#^${line%%=*}=.*#$line#" "$R/$f"
+	done < "$R/.gd/prop-orig"
+	rm -f "$R/.gd/prop-orig"
+}
+gd_prop_restore_all
 # Android 14 and later: the EGL loader takes only the library named by these properties.
-if [ "$API" -ge 34 ] && [ -f "$R/vendor/lib64/egl/libEGL_swiftshader.so" ]; then HALS="$HALS egl=swiftshader"; fi
+if [ -n "${GD_HOST_EGL:-}" ]; then
+	HALS="$HALS egl=$GD_HOST_EGL gralloc=gdhost"
+	if [ -n "${GD_HOST_VULKAN:-}" ]; then HALS="$HALS vulkan=$GD_HOST_VULKAN"; fi
+	for h in $HALS; do gd_prop_override "ro.hardware.${h%%=*}" "${h#*=}"; done
+elif [ "$API" -ge 34 ] && [ -f "$R/vendor/lib64/egl/libEGL_swiftshader.so" ]; then HALS="$HALS egl=swiftshader"; fi
 printf '\non early-init\n' >> "$R/init.gd.rc"
 for h in $HALS; do printf '    setprop ro.hardware.%s %s\n' "${h%%=*}" "${h#*=}" >> "$R/init.gd.rc"; done
+# The phone's properties its GPU driver and mapper read (HostGpu.java), e.g. vendor.gralloc.enable_snapalloc,
+# which selects the layout of buffer handles.
+if [ -n "${GD_HOST_EGL:-}" ]; then
+	for h in ${GD_HOST_PROPS:-}; do
+		case "$h" in ro.*) gd_prop_override "${h%%=*}" "${h#*=}" ;; esac
+		printf '    setprop %s %s\n' "${h%%=*}" "${h#*=}" >> "$R/init.gd.rc"
+	done
+fi
 # Android 9 and later: Codec2 allocates linear buffers from /dev/ion, or else from
 # /dev/dma_heap/system; recent kernels have no ION, and apps cannot reach the host's DMA heaps.
 # gdsup answers for /dev/ion (a plain file here). Without it decoders fail to start (Ogg sounds

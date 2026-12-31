@@ -1,0 +1,8 @@
+LIBC { local: *; };
+LIBC_N { } LIBC;
+LIBC_O { } LIBC_N;
+LIBC_OMR1 { } LIBC_O;
+LIBC_P { } LIBC_OMR1;
+LIBC_Q { } LIBC_P;
+LIBC_R { global: _Unwind_RaiseException; _Unwind_Resume; _Unwind_DeleteException; _Unwind_GetIP; _Unwind_SetIP;
+	_Unwind_SetGR; _Unwind_GetLanguageSpecificData; _Unwind_GetRegionStart; pthread_cond_clockwait; } LIBC_Q;

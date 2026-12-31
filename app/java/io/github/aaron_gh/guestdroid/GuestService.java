@@ -198,6 +198,28 @@ public class GuestService extends Service {
         starter.start();
     }
 
+    /** Bound in the guest as /dev/gdgralloc (gd-run.sh): graphics buffers from the phone's allocator. */
+    static File grallocSocket(Context c) {
+        return new File(guestHome(c), "gralloc");
+    }
+
+    /**
+     * The phone's GPU driver, installed in {@code root} with the buffer service running, or null
+     * (the guest renders in software). A file named no-host-gpu in the guest home turns it off.
+     */
+    private HostGpu.Driver hostGpu(File home, File root) {
+        String level = Installer.info(home, root.getParentFile().getName()).getProperty("apiLevel", "0");
+        int api = (int) Double.parseDouble(level);
+        HostGpu.Driver d = api >= HostGpu.MIN_API ? HostGpu.available() : null;
+        if (d != null && !new File(home, "no-host-gpu").exists() && HostGpu.install(root, d, api)
+                && Native.startGralloc(grallocSocket(this).getPath())) {
+            return d;
+        }
+        HostGpu.remove(root);
+        grallocSocket(this).delete();
+        return null;
+    }
+
     /** Versions installed before the renderer step: installs it now (worker thread). */
     private void ensureRenderer(File home, File root) throws IOException {
         String level = Installer.info(home, root.getParentFile().getName()).getProperty("apiLevel", "0");
@@ -240,6 +262,13 @@ public class GuestService extends Service {
                 root.getPath());
         prep.environment().put("TMPDIR", getCacheDir().getPath());
         prep.environment().put("GD_DENSITY", Integer.toString(density));
+        HostGpu.Driver gpu = hostGpu(home, root);
+        if (gpu != null) {
+            prep.environment().put("GD_HOST_EGL", gpu.egl);
+            prep.environment().put("GD_HOST_VULKAN", gpu.vulkan);
+            prep.environment().put("GD_HOST_MAPPER", gpu.mapper);
+            prep.environment().put("GD_HOST_PROPS", gpu.props);
+        }
         if (new File(home, "probe").exists()) prep.environment().put("GD_PROBE", "1");
         prep.redirectErrorStream(true);
         prep.redirectOutput(new File(home, "prepare.log"));

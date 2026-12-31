@@ -1,0 +1,7 @@
+LIBBINDER_NDK { local: *; };
+LIBBINDER_NDK29 { } LIBBINDER_NDK;
+LIBBINDER_NDK30 { global: AIBinder_markVintfStability; AIBinder_Class_setHandleShellCommand; } LIBBINDER_NDK29;
+LIBBINDER_NDK31 { global: AServiceManager_isDeclared; AServiceManager_waitForService; AIBinder_Class_getDescriptor; } LIBBINDER_NDK30;
+LIBBINDER_NDK33 { } LIBBINDER_NDK31;
+LIBBINDER_NDK34 { } LIBBINDER_NDK33;
+LIBBINDER_NDK35 { } LIBBINDER_NDK34;

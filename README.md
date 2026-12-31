@@ -9,6 +9,7 @@ GuestDroid is in development. Features and behavior may change.
 - Android 7.0, 7.1 and 8.1 through 17 (API levels 24 to 37), from the arm64 system images that Google publishes for the Android Emulator.
 - Three image types for each version, where Google offers them: AOSP (no Google apps), Google APIs (Google Play services) and Google Play (Google Play services and the Play Store, from Android 9).
 - A full-screen guest display with touch input, a hardware keyboard and an on-screen keyboard.
+- The phone's GPU, in guests whose system libraries the phone's graphics driver can use (tested with an Adreno 830: Android 10 to 17). Other guests render in software.
 - Audio output and audio input.
 - The phone's network connection, battery state and clipboard.
 - Vibration on Android 7.0, 7.1 and Android 11 and later.
@@ -95,10 +96,12 @@ The APK is `build/guestdroid.apk`. The build downloads the TalkBack 5 source fro
 - **gdsup** (`native/gdsup`) is a seccomp supervisor. It provides what the guest expects from the kernel and an app cannot open: a user-space Binder driver, the input devices, the display, netlink, BPF maps and ION memory.
 - **gdstub** (`native/gdstub`) stands in for system services that need kernel features apps do not have, such as vold, netd and the DNS resolver.
 - **The host app** (`app/`) downloads and installs images, shows the guest display, plays and records guest audio, and passes the phone's state to the guest.
+- **The phone's GPU** (`HostGpu.java`): the phone's graphics driver, mapper and the vendor libraries they use are copied into the guest's `/vendor`, with names that clash with the guest's own libraries changed. The guest uses them only if its system libraries define every symbol they need. Graphics buffers come from the phone's allocator through the host app (`/dev/gdgralloc`); `gralloc.gdhost` serves older guests' gralloc, and a wrapper in front of the phone's mapper lets the driver find buffers those guests import. Compatibility libraries (`native/compat`) supply libc, liblog and libbinder_ndk functions that older guests lack. The host app shows the guest's frames without copying them.
 - **Guest components** (`native/` and `guestapp/`) include the audio, display, gralloc, power, sensor and vibrator modules, the input method, the network agent and the fold posture overlay.
 
 ## Known limitations
 
+- The phone's GPU needs a driver with the IMapper 5 mapper (phones with Android 14 or later vendor software). Drivers with thread-local storage, such as Adreno's, do not load in Android 9 and earlier guests, which render in software.
 - Android 8.1, 9 and 10 have no vibration.
 - 32-bit ARM programs in a guest do not run.
 - Signing in to Google Play in a guest has not been tested.

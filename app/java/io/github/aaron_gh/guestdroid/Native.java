@@ -34,6 +34,9 @@ final class Native {
     /** Listens for the guest audio HAL at {@code socket} and plays its stream. */
     static native void startAudio(String socket);
 
+    /** Serves graphics buffers from the phone's allocator at {@code socket}; false when it cannot. */
+    static native boolean startGralloc(String socket);
+
     /** Unpacks the ext4 filesystem at byte {@code offset} of {@code image} into {@code dest}; null, or an error message. */
     static native String extractExt4(String image, long offset, String dest);
 

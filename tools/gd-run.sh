@@ -67,6 +67,12 @@ fi
 export PROOT_CGROUP_NAMES=foreground:background:system-background:top-app:restricted
 # Android 11 and later: kernel version and configuration from the VINTF matrix (prepare-rootfs.sh).
 KREL=; if [ -s "$R/.gd/kernel-release" ]; then KREL=$(cat "$R/.gd/kernel-release"); EXTRA="$EXTRA -b $R/.gd/config.gz:/proc/config.gz"; fi
+# The phone's GPU driver in the guest (HostGpu.java): the GPU (Adreno: KGSL; Mali; PowerVR; DRM
+# render nodes), the DMA-BUF heaps and the host app's buffer service.
+if [ -f "$R/.gd/hostgpu.stamp" ] && [ -S "$G/gralloc" ]; then
+	for d in /dev/kgsl-3d0 /dev/mali0 /dev/pvr_sync /dev/dri /dev/dma_heap; do if [ -e "$d" ]; then EXTRA="$EXTRA -b $d"; fi; done
+	EXTRA="$EXTRA -b $G/gralloc:/dev/gdgralloc"
+fi
 # Android 9 and later: lmkd is critical and exits without kernel memory pressure events, which
 # an app cannot get; gdstub takes its socket.
 if [ "${API:-25}" -ge 28 ]; then EXTRA="$EXTRA -b $R/.gd/bin/gdstub:/system/bin/lmkd"; fi

@@ -17,7 +17,7 @@ rm -rf "$out" && mkdir -p "$out/lib/arm64-v8a" "$out/gen" "$out/classes" "$out/a
 cp "$out/bin/gdsup" "$out/lib/arm64-v8a/libgdsup.so"
 cp "$proot/libproot.so" "$proot/libproot-loader.so" "$out/lib/arm64-v8a/"
 "$cc" -Wl,-z,max-page-size=16384 -shared -fPIC -O2 -Wall -Wextra -Wno-unused-parameter -o "$out/lib/arm64-v8a/libgdhost.so" \
-	"$root/app/jni/gdhost.c" "$root/app/jni/ext4.c" "$root/app/jni/erofs.c" -landroid -lnativewindow -llog -laaudio
+	-I"$root/native/gralloc5" "$root/app/jni/gdhost.c" "$root/app/jni/ext4.c" "$root/app/jni/erofs.c" -landroid -lnativewindow -llog -laaudio -ldl
 cp "$root/tools/gd-run.sh" "$root/tools/prepare-rootfs.sh" "$root/tools/vintf-kernel.awk" "$out/assets/"
 "$root/native/build-guest.sh" "$out/assets/guest/bin" "$out/assets/guest/lib" >/dev/null
 
