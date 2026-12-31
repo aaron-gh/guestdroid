@@ -61,6 +61,10 @@ if [ "${API:-25}" -ge 36 ]; then
 	CG=$R/.gd/cgroup; rm -rf "$CG"; mkdir -p "$CG/system" "$CG/apps"
 	EXTRA="$EXTRA -b $CG:/sys/fs/cgroup"; export PROOT_CGROUP_NULL=/uid_:/sys/fs/cgroup/
 fi
+# /proc/<pid>/cgroup shows the host's groups; libprocessgroup fails on names other than the
+# stock ones (One UI: foreground_window, midground), and system_server stops on that failure.
+# Other names show as foreground (proot patch 0116).
+export PROOT_CGROUP_NAMES=foreground:background:system-background:top-app:restricted
 # Android 11 and later: kernel version and configuration from the VINTF matrix (prepare-rootfs.sh).
 KREL=; if [ -s "$R/.gd/kernel-release" ]; then KREL=$(cat "$R/.gd/kernel-release"); EXTRA="$EXTRA -b $R/.gd/config.gz:/proc/config.gz"; fi
 # Android 9 and later: lmkd is critical and exits without kernel memory pressure events, which

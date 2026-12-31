@@ -1,0 +1,101 @@
+--- a/src/path/path.c
++++ b/src/path/path.c
+@@ -734,7 +734,90 @@
+ 		else if (strncmp(line, "Gid:", 4) == 0)
+ 			fprintf(o, "Gid:\t%u\t%u\t%u\t%u\n", ids[4], ids[5], ids[6], ids[7]);
+ 		else
++			fputs(line, o);
++	}
++	fclose(in);
++	fclose(o);
++	strcpy(result, out);
++}
++
++/* GuestDroid (PROOT_CGROUP_NAMES set, group names separated by colons): in /proc/<pid>[/task/<tid>]/cgroup,
++ * a cgroup v1 group whose first path component is not in the list shows as the first name in the list.
++ * Android's libprocessgroup knows only the stock group names and fails on others (One UI's
++ * foreground_window, midground, abnormal), and system_server stops when Looper's slow-message log
++ * asks for the group of such a thread.  */
++static bool cgroup_name_known(const char *list, const char *name, size_t len)
++{
++	while (*list != '\0') {
++		const char *end = strchr(list, ':');
++		size_t n = end != NULL ? (size_t) (end - list) : strlen(list);
++		if (n == len && strncmp(list, name, n) == 0)
++			return true;
++		if (end == NULL)
++			break;
++		list = end + 1;
++	}
++	return false;
++}
++
++static void map_proc_cgroup(const Tracee *tracee, char result[PATH_MAX])
++{
++	static const char *list;
++	static bool checked;
++	char out[PATH_MAX], line[1024];
++	const char *p;
++	size_t first;
++	FILE *in, *o;
++
++	if (!checked) {
++		list = getenv("PROOT_CGROUP_NAMES");
++		checked = true;
++	}
++	if (list == NULL || *list == '\0' || tracee == NULL || strncmp(result, "/proc/", 6) != 0)
++		return;
++	p = result + 6;
++	if (*p < '0' || *p > '9')
++		return;
++	while (*p >= '0' && *p <= '9')
++		p++;
++	if (strncmp(p, "/task/", 6) == 0) {
++		p += 6;
++		if (*p < '0' || *p > '9')
++			return;
++		while (*p >= '0' && *p <= '9')
++			p++;
++	}
++	if (strcmp(p, "/cgroup") != 0)
++		return;
++
++	first = strchr(list, ':') != NULL ? (size_t) (strchr(list, ':') - list) : strlen(list);
++	if (snprintf(out, sizeof(out), "%s/gd-cgroup-%d", get_temp_directory(), tracee->pid) >= (int) sizeof(out))
++		return;
++	in = fopen(result, "re");
++	if (in == NULL)
++		return;
++	o = fopen(out, "we");
++	if (o == NULL) {
++		fclose(in);
++		return;
++	}
++	while (fgets(line, sizeof(line), in) != NULL) {
++		/* "ID:CONTROLLERS:/PATH"; cgroup v2 ("0::/PATH") is left as it is.  */
++		char *c1 = strchr(line, ':');
++		char *c2 = c1 != NULL ? strchr(c1 + 1, ':') : NULL;
++		char *name, *end;
++
++		if (c2 == NULL || c2 == c1 + 1 || c2[1] != '/') {
++			fputs(line, o);
++			continue;
++		}
++		name = c2 + 2;
++		end = name + strcspn(name, "/\n");
++		if (end == name || cgroup_name_known(list, name, (size_t) (end - name))) {
+ 			fputs(line, o);
++			continue;
++		}
++		fprintf(o, "%.*s/%.*s%s", (int) (name - line - 1), line, (int) first, list, end);
+ 	}
+ 	fclose(in);
+ 	fclose(o);
+@@ -914,6 +997,7 @@
+ 
+ 	map_selinux_attr(result);
+ 	map_proc_status(tracee, result);
++	map_proc_cgroup(tracee, result);
+ 
+ skip:
+ 	VERBOSE(tracee, 2, "vpid %" PRIu64 ":          -> \"%s\"",
