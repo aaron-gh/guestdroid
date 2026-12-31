@@ -132,7 +132,14 @@ public class GuestService extends Service {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
             type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
         }
-        startForeground(1, notification(), type);
+        try {
+            startForeground(1, notification(), type);
+        } catch (SecurityException e) {
+            // Started from the background (a shortcut, the notification, TestReceiver): Android
+            // refuses the microphone type there; the guest runs without audio input.
+            Log.i(TAG, "Guest started without audio input: " + e.getMessage());
+            startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        }
         if (process == null && (starter == null || !starter.isAlive())) startGuest();
         return START_NOT_STICKY;
     }
