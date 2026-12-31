@@ -1219,7 +1219,11 @@ static int do_write(struct thread *th, uint8_t *buf, size_t size, size_t *consum
 				d->work.kind = W_DEATH;
 				d->work.death = d;
 				r->death = d;
-				if (!r->node->proc || r->node->proc->dead) queue_death(d, th);
+				/* Already dead: to the process, as the kernel does (since 4.14), not to this thread. A
+				 * thread that registers while handling a transaction would get BR_DEAD_BINDER while it
+				 * waits for the reply to a later call, and run the recipient nested in that call
+				 * (system_server then deadlocked when SystemUI died while registering an organizer). */
+				if (!r->node->proc || r->node->proc->dead) queue_death(d, NULL);
 			} else {
 				struct death *d = r->death;
 				if (!d || d->cookie != hc.cookie) break;
@@ -1366,6 +1370,11 @@ static size_t fill(struct thread *th, uint64_t notif_id, uint8_t *out, size_t ca
 				d->delivered = 1;
 				d->dnext = p->delivered;
 				p->delivered = d;
+				/* A recipient can make calls: end the read here, as the kernel does. libbinder runs
+				 * commands left in its read buffer while it waits for a reply, so a second
+				 * BR_DEAD_BINDER would run nested in the first recipient's call (system_server
+				 * deadlocked on the window lock when SystemUI's display area organizers died). */
+				goto done;
 			}
 			break;
 		}
