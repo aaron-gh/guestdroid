@@ -1,6 +1,6 @@
 #!/bin/sh
 # Mac-side: install Android versions in GuestDroid on a device, one after another, accepting
-# Google's licence (debuggable builds; as AAE's --accept-licence). Usage: gdinstall.sh SERIAL API...
+# Google's licence (debuggable builds; TestReceiver). Usage: gdinstall.sh SERIAL API...
 # API is the repository API level (24, 27, 37.0, ...); TAG (default, google_apis,
 # google_apis_playstore) selects the image, default by default.
 S=${1:?serial}; shift
@@ -8,7 +8,8 @@ P=io.github.aaron_gh.guestdroid
 for api in "$@"; do
 	tag=${TAG:-default}; id=android-$api-$tag
 	adb -s "$S" shell "am force-stop $P"; adb -s "$S" logcat -c
-	adb -s "$S" shell "am start -a $P.action.INSTALL --es path 'system-images;android-$api;$tag;arm64-v8a' --ez accept_licence true -f 0x10008000 -n $P/.MainActivity" >/dev/null
+	# TestReceiver: without the app's screens coming to the front.
+	adb -s "$S" shell "cmd deviceidle tempwhitelist -d 120000 $P >/dev/null; am broadcast -n $P/.TestReceiver -a $P.test.INSTALL --es path 'system-images;android-$api;$tag;arm64-v8a'" >/dev/null
 	t0=$(date +%s)
 	while :; do
 		sleep 10

@@ -37,6 +37,10 @@
             android:name=".VersionsActivity"
             android:exported="false"
             android:label="@string/versions" />
+        <!-- Debuggable builds only: starts, stops and installs without the app's screens (testing). -->
+        <receiver
+            android:name=".TestReceiver"
+            android:exported="true" />
         <service
             android:name=".InstallService"
             android:exported="false"
