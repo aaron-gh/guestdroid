@@ -345,6 +345,29 @@ if [ "$API" -ge 26 ]; then
 			if [ -d "$d" ]; then mkdir -p "$R/.gd/disabled-apps"; rm -rf "$R/.gd/disabled-apps/${d##*/}"; mv "$d" "$R/.gd/disabled-apps/"; fi
 		done
 	fi
+	# The guest has no NFC HAL. The NFC app (persistent; Android 16 and later: in the nfcservices
+	# APEX) waits 3 seconds for the HAL, exits and is restarted without end.
+	mkdir -p "$R/.gd/disabled-permissions"
+	for f in "$R"/vendor/etc/permissions/android.hardware.nfc*.xml "$R"/system/etc/permissions/android.hardware.nfc*.xml \
+		"$R"/vendor/etc/permissions/com.android.nfc_extras.xml "$R"/system/etc/permissions/com.android.nfc_extras.xml; do
+		if [ -f "$f" ]; then mv "$f" "$R/.gd/disabled-permissions/"; fi
+	done
+	# (Android 16 and later: also in the NFC HAL's vendor APEX.)
+	for f in "$R"/apex/com.android.hardware.nfc*/etc/permissions/android.hardware.nfc*.xml; do
+		if [ -f "$f" ]; then a=${f#"$R"/apex/}; mv "$f" "$R/.gd/disabled-permissions/${a%%/*}-${f##*/}"; fi
+	done
+	for d in "$R"/system/app/NfcNci* "$R"/system/priv-app/NfcNci* "$R"/apex/com.android.nfcservices/priv-app/NfcNci*; do
+		if [ -d "$d" ]; then mkdir -p "$R/.gd/disabled-apps"; rm -rf "$R/.gd/disabled-apps/${d##*/}"; mv "$d" "$R/.gd/disabled-apps/"; fi
+	done
+	# The UWB HAL (a vendor APEX) needs the emulator; with the feature declared, system_server asks
+	# servicemanager for it every second.
+	for f in "$R"/vendor/etc/permissions/android.hardware.uwb*.xml "$R"/system/etc/permissions/android.hardware.uwb*.xml; do
+		if [ -f "$f" ]; then mv "$f" "$R/.gd/disabled-permissions/"; fi
+	done
+	# The emulator's multi-display app retries its qemu pipe in a loop without delay.
+	for d in "$R"/system_ext/priv-app/MultiDisplayProvider "$R"/system/priv-app/MultiDisplayProvider; do
+		if [ -d "$d" ]; then mkdir -p "$R/.gd/disabled-apps"; rm -rf "$R/.gd/disabled-apps/${d##*/}"; mv "$d" "$R/.gd/disabled-apps/"; fi
+	done
 	for m in "$R"/vendor/manifest.xml "$R"/vendor/etc/vintf/manifest.xml "$R"/vendor/etc/vintf/manifest/*.xml "$R"/vendor/etc/vintf/manifest/*.gd-orig; do
 		case "$m" in
 		*.gd-orig) rm -f "$m"; continue ;; # old backup location (libvintf reads all files)
