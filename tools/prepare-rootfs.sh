@@ -547,9 +547,9 @@ else HALS="gatekeeper=ranchu keystore=default power=gd sensors=gd"; fi
 for d in "$R"/.gd/disabled-apps/DeviceLockController*; do
 	if [ -d "$d" ] && [ -d "$R/apex/com.android.devicelock/priv-app" ]; then mv "$d" "$R/apex/com.android.devicelock/priv-app/"; fi
 done
-# Android 14 and later: bpfloader cannot load anything in an app and exits before it reports
+# Android 13 and later: bpfloader cannot load anything in an app and exits before it reports
 # completion; the pins are gdsup's stand-ins (gd-run.sh), so completion is reported here.
-if [ "$API" -ge 34 ]; then
+if [ "$API" -ge 33 ]; then
 	# (Android 15: netbpfload, defined in /system and in the Tethering module's rc files.)
 	for f in "$R/system/etc/init/bpfloader.rc" "$R/system/etc/init/netbpfload.rc"; do
 		if [ -f "$f" ] && ! grep -q '^# gd: comments only' "$f"; then mv "$f" "$R/.gd/disabled-init/"; fi

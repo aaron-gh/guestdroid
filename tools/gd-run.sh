@@ -81,8 +81,9 @@ if [ "${API:-25}" -ge 37 ]; then
 	mkdir -p "$R/.gd/proc-net"; echo '000003e8 00000040 000f4240 3b9aca00' > "$R/.gd/proc-net/psched"
 	export PROOT_PROC_NET_DIR=$R/.gd/proc-net # proot patch 0114
 fi
-# Android 14 and later: a stand-in /sys/fs/bpf with the pins of the guest's BPF objects (gdsup -B).
-BPFFS=; if [ "${API:-25}" -ge 34 ]; then
+# Android 13 and later: a stand-in /sys/fs/bpf with the pins of the guest's BPF objects (gdsup -B).
+# (Android 13: its updated Connectivity module opens netd's maps at boot.)
+BPFFS=; if [ "${API:-25}" -ge 33 ]; then
 	BPFFS=$R/.gd/bpffs; if [ -d "$BPFFS" ]; then chmod -R u+w "$BPFFS"; rm -rf "$BPFFS"; fi; rm -rf "$BPFFS.maps"
 	mkdir -p "$BPFFS"; EXTRA="$EXTRA -b $BPFFS:/sys/fs/bpf"
 fi
